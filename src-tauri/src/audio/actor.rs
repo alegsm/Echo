@@ -19,6 +19,8 @@ mod setup;
 mod telemetry;
 
 const ACTIVE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(20);
+/// A renderer that decides nothing about a staged recording for this long has lost it.
+const STAGE_LIMIT: Duration = Duration::from_secs(3);
 
 pub(crate) enum ActorCommand {
     Reserved(CaptureReservation),
@@ -29,6 +31,12 @@ pub(crate) enum ActorCommand {
     Stop(
         StopCapture,
         SyncSender<Result<AudioArtifactMetadata, CaptureError>>,
+    ),
+    /// Asks right before it takes effect whether it still may.
+    Stage(
+        StopCapture,
+        Box<dyn FnOnce() -> bool + Send>,
+        SyncSender<Result<(), CaptureError>>,
     ),
     Cancel(CancelCapture),
     CancelRecopy {
@@ -69,7 +77,20 @@ pub(crate) enum ActorCommand {
     FreezeTime(SyncSender<()>),
     #[cfg(test)]
     AdvanceTime(Duration, SyncSender<()>),
+    /// A stop that the actor gets to only this much later, before it looks at any deadline.
+    #[cfg(test)]
+    StopAfter(
+        Duration,
+        StopCapture,
+        SyncSender<Result<AudioArtifactMetadata, CaptureError>>,
+    ),
     Shutdown,
+}
+
+/// The microphone is closed and nothing of the recording is finished yet.
+struct Staged {
+    duration: Duration,
+    expires_at: Instant,
 }
 
 struct ActiveCapture<Stream> {
@@ -92,6 +113,7 @@ struct ActiveCapture<Stream> {
     channel_count: u16,
     sample_format: &'static str,
     capture_started_at: Instant,
+    staged: Option<Staged>,
     last_progress_second: u64,
     diagnostics: Option<crate::microphone_diagnostics::MicrophoneDiagnostics>,
     device_observer: Option<super::device_observation::DefaultInputDeviceObserver>,
@@ -100,6 +122,24 @@ struct ActiveCapture<Stream> {
 impl<Stream> ActiveCapture<Stream> {
     fn live(&self) -> Option<&crate::services::dictation::live::LiveInput> {
         self.reservation.live.as_ref()
+    }
+
+    /// How long it has recorded. That does not go on once it is staged.
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.staged.as_ref().map_or_else(
+            || now.duration_since(self.capture_started_at),
+            |staged| staged.duration,
+        )
+    }
+
+    /// Why the device ended this recording, if it did. Final once the stream is closed.
+    fn fault(&self) -> Option<CaptureErrorCode> {
+        match self.buffer.latched_event() {
+            Some(BackendEvent::StreamError(_, code)) => Some(code),
+            _ => self
+                .interrupted
+                .then_some(CaptureErrorCode::DeviceUnavailable),
+        }
     }
 
     fn duration_ms(&self) -> u64 {
@@ -186,7 +226,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         if let Some(active) = &self.active {
             // Catch up after a stall without sleeping between batches. Always
             // yield to queued commands before consuming the next batch.
-            let wait = if active.pending.is_some() {
+            let wait = if active.pending.is_some() && active.staged.is_none() {
                 Duration::ZERO
             } else {
                 ACTIVE_MAINTENANCE_INTERVAL
@@ -224,6 +264,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             ActorCommand::Stop(request, reply) => {
                 let _ = reply.send(self.stop(request));
             }
+            ActorCommand::Stage(request, may_act, reply) => {
+                let _ = reply.send(self.stage(request, may_act));
+            }
             ActorCommand::Cancel(request) => self.cancel_request(request),
             ActorCommand::CancelRecopy {
                 generation,
@@ -232,6 +275,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 reply,
             } => {
                 let confirmed = self.confirm_recopy(generation, &intent_id, session_id.as_deref());
+                self.gate.close_recopy(generation);
                 let _ = reply.send(confirmed);
             }
             #[cfg(test)]
@@ -315,6 +359,11 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 self.drain_capture();
                 self.reap_artifacts();
                 let _ = reply.send(());
+            }
+            #[cfg(test)]
+            ActorCommand::StopAfter(duration, request, reply) => {
+                self.test_now = Some(self.now() + duration);
+                self.handle_command(ActorCommand::Stop(request, reply));
             }
             ActorCommand::Shutdown => {}
         }

@@ -108,7 +108,7 @@ impl Fixture {
     }
 
     /// `with` allows a recording of any length. Here the limits of the capture are given.
-    fn within(
+    pub fn within(
         limits: AudioCapturePolicy,
         (backend, input): (FakeBackend, FakeInput),
         protocol: Protocol,
@@ -1335,7 +1335,7 @@ fn limits(place: Place) -> AudioCapturePolicy {
 
 impl Fixture {
     /// The state, the error and whether something runs.
-    fn status(&self) -> (EchoState, Option<EchoErrorCode>, bool) {
+    pub(super) fn status(&self) -> (EchoState, Option<EchoErrorCode>, bool) {
         let runtime = self.app.state::<EchoRuntime>();
         let now = runtime.desktop_snapshot().unwrap().snapshot;
         let busy = runtime.activity().unwrap() == Activity::Running;
@@ -1343,7 +1343,7 @@ impl Fixture {
     }
 
     /// Another recording whose text is still on its way.
-    fn older_job(&self, id: &str) -> ActiveJob {
+    pub(super) fn older_job(&self, id: &str) -> ActiveJob {
         let mut request = request();
         request.intent_id = id.into();
         request.artifact_intent_id = id.into();

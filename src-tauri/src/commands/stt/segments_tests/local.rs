@@ -37,20 +37,20 @@ fn q4_stop(idle_generation: u64) -> FileArgs<StopProof> {
     })
 }
 
-struct Fixture {
-    app: tauri::App<MockRuntime>,
-    overlay: tauri::WebviewWindow<MockRuntime>,
-    capture: DesktopAudioCapture,
-    input: FakeInput,
-    models: Arc<LocalModels>,
-    partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
+pub(super) struct Fixture {
+    pub(super) app: tauri::App<MockRuntime>,
+    pub(super) overlay: tauri::WebviewWindow<MockRuntime>,
+    pub(super) capture: DesktopAudioCapture,
+    pub(super) input: FakeInput,
+    pub(super) models: Arc<LocalModels>,
+    pub(super) partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
     /// Told after each of them.
     published: Arc<tokio::sync::Notify>,
-    db: PathBuf,
+    pub(super) db: PathBuf,
 }
 
 impl Fixture {
-    fn new(root: &Path, helper: PathBuf, model: Option<&Path>) -> Self {
+    pub(super) fn new(root: &Path, helper: PathBuf, model: Option<&Path>) -> Self {
         let models = LocalModels::fixture(root.to_owned(), model, helper);
         let db = root.join("history.sqlite3");
         let storage = crate::storage::test_support::initialized(&db);
@@ -113,7 +113,7 @@ impl Fixture {
         }
     }
 
-    fn select(&self, source: TranscriptionSource) {
+    pub(super) fn select(&self, source: TranscriptionSource) {
         let storage = self.app.state::<EchoStorage>();
         storage
             .update_settings(
@@ -126,7 +126,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn record(
+    pub(super) async fn record(
         &self,
         id: &str,
         samples: &[f32],
@@ -154,7 +154,7 @@ impl Fixture {
         self.feed(session, samples, automatic).await
     }
 
-    fn guard_hosted(&self) {
+    pub(super) fn guard_hosted(&self) {
         use crate::services::credentials::{tests::CountingStore, CredentialService};
         let credentials = CountingStore::default();
         self.app.manage(CredentialService::new(credentials.clone()));
@@ -256,7 +256,7 @@ impl Fixture {
         }
     }
 
-    fn check(
+    pub(super) fn check(
         &self,
         req: &TranscribeArtifactRequest,
         result: &crate::commands::stt::TranscribeArtifactResult,
@@ -669,7 +669,7 @@ fn runs(usage: &RecordingUsage) -> Vec<String> {
         .collect()
 }
 
-fn script(path: &Path, body: &str) {
+pub(super) fn script(path: &Path, body: &str) {
     let source = format!(
         r#"#!/bin/sh
 read_frame() {{
@@ -688,7 +688,7 @@ read_frame
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-const SUCCESS: &str = r#"
+pub(super) const SUCCESS: &str = r#"
 printf 'EIPC\002\000\001\200\000\000\000\000'
 while read_frame; do
     if [ "$frame_op" = 196610 ]; then

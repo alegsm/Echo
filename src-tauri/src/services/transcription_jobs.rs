@@ -64,9 +64,38 @@ impl Drop for ProviderPermit {
     }
 }
 
+/// How often in a row the session that moved a counter last has moved it. Echo names every session
+/// itself and only once, while the overlay may use an intent again.
+#[derive(Default)]
+pub(crate) struct LastSteps {
+    session_id: String,
+    steps: u64,
+}
+
+impl LastSteps {
+    pub(crate) fn note(&mut self, session_id: &str) {
+        if self.session_id != session_id {
+            *self = Self {
+                session_id: session_id.to_owned(),
+                steps: 0,
+            };
+        }
+        self.steps += 1;
+    }
+
+    /// `total` without the last steps if those are of the session `own`. So its own steps never
+    /// change the answer, and a step of any other session raises it for good. A capture that has no
+    /// session yet has done nothing.
+    pub(crate) fn others(&self, own: Option<&str>, total: u64) -> u64 {
+        let is_own = own == Some(self.session_id.as_str());
+        total - if is_own { self.steps } else { 0 }
+    }
+}
+
 #[derive(Default)]
 struct JobRegistry {
     next_sequence: u64,
+    last: LastSteps,
     active: HashMap<JobKey, JobEntry>,
     tombstones: HashMap<JobKey, Instant>,
     deliveries: DeliveryRegistry,
@@ -95,15 +124,22 @@ impl JobEntry {
 impl TranscriptionJobs {
     pub(crate) fn idle_sequence(&self, dormant: &[(&str, &str)]) -> Option<u64> {
         let registry = self.inner.try_lock().ok()?;
-        if registry.deliveries.pending()
-            || registry.active.values().any(|entry| {
-                let request = &entry.active.request;
-                !dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
-            })
-        {
-            return None;
-        }
-        Some(registry.next_sequence)
+        registry
+            .is_idle(dormant, None)
+            .then_some(registry.next_sequence)
+    }
+
+    /// Like `idle_sequence`, as if the session `own` never had a job. That job may still use the registry while
+    /// it ends, so this waits for the lock.
+    pub(crate) fn idle_sequence_beside(
+        &self,
+        dormant: &[(&str, &str)],
+        own: Option<&str>,
+    ) -> Option<u64> {
+        let registry = self.lock().ok()?;
+        registry
+            .is_idle(dormant, own)
+            .then(|| registry.last.others(own, registry.next_sequence))
     }
 
     /// Acquire before a provider permit so queued repairs consume no request capacity.
@@ -432,6 +468,15 @@ impl TranscriptionJobs {
 }
 
 impl JobRegistry {
+    fn is_idle(&self, dormant: &[(&str, &str)], own: Option<&str>) -> bool {
+        let is_exempt = |request: &JobRequest| {
+            dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
+                || own == Some(request.session_id.as_str())
+        };
+        !self.deliveries.pending()
+            && (self.active.values()).all(|entry| is_exempt(&entry.active.request))
+    }
+
     fn admit(
         &mut self,
         request: JobRequest,
@@ -448,6 +493,7 @@ impl JobRegistry {
             return Err(SttJobError::invalid());
         }
         self.next_sequence = self.next_sequence.saturating_add(1);
+        self.last.note(&request.session_id);
         let active = ActiveJob {
             job_sequence: self.next_sequence,
             request,

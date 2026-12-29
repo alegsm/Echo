@@ -19,6 +19,7 @@ mod preview;
 mod registry;
 mod release;
 mod repair_lifecycle;
+mod repeat_gesture;
 mod seam;
 
 use super::{

@@ -21,7 +21,8 @@ enum Stage {
 
 #[derive(Default)]
 pub(in crate::platform) struct State {
-    bound: AtomicBool,
+    /// When the field of the first press was bound.
+    bound: OnceLock<Instant>,
     failure: OnceLock<(Stage, Reason)>,
 }
 
@@ -67,6 +68,20 @@ pub(crate) struct RepeatFocus {
 }
 
 struct Permit(&'static AtomicBool);
+impl Permit {
+    /// Waits for the observer of an older gesture, which lets go once that gesture is over. The
+    /// gesture that waits is over as well when a newer one replaces it, so only one ever waits.
+    fn take_over(in_use: &'static AtomicBool, live: &AtomicBool) -> Option<Self> {
+        let until = Instant::now() + super::HANDOFF;
+        while in_use.swap(true, Ordering::AcqRel) {
+            if !live.load(Ordering::Acquire) || Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some(Self(in_use))
+    }
+}
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -100,15 +115,13 @@ impl RepeatFocus {
     ) -> Self {
         let (focus, requests) = Self::channel();
         let state = focus.state.clone();
-        if in_use.swap(true, Ordering::AcqRel) {
-            state.fail(Stage::Bind, Reason::WorkerBusy);
-            return focus;
-        }
-        let permit = Permit(in_use);
         if std::thread::Builder::new()
             .name("repeat-focus".into())
             .spawn(move || {
-                let _permit = permit;
+                let Some(_permit) = Permit::take_over(in_use, &live) else {
+                    state.fail(Stage::Bind, Reason::WorkerBusy);
+                    return;
+                };
                 let observer = match bind(state.clone()) {
                     Ok(observer) => observer,
                     Err(reason) => {
@@ -164,12 +177,13 @@ impl RepeatFocus {
         }
     }
 
-    pub(crate) fn second_press(&mut self) {
+    /// The second press went down at `edge`, which may be a while ago.
+    pub(crate) fn second_press(&mut self, edge: Instant) {
         // Never wait for a bind or let one that finishes later rescue this edge.
         if !self.paste {
             return;
         }
-        if !self.state.bound.load(Ordering::Acquire) {
+        if self.state.bound.get().is_none_or(|at| *at > edge) {
             self.state.fail(Stage::Second, Reason::Unbound);
         } else {
             self.second = self.request(Stage::Second).ok();
@@ -220,7 +234,7 @@ fn observe(
     if !state.unchanged() || !live.load(Ordering::Acquire) {
         return;
     }
-    state.bound.store(true, Ordering::Release);
+    let _ = state.bound.set(Instant::now());
     if let Err(reason) = observer.validate() {
         state.fail(Stage::Initial, reason);
         return;

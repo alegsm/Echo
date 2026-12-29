@@ -204,3 +204,73 @@ fn repeat_refuses_an_unreleased_segment_and_remembers_it_after_retirement() {
     registry.retire(&entry);
     assert_ne!(registry.idle_epoch(&jobs).unwrap(), before);
 }
+
+// Keep: a second press may discard only its own recording, so that one refuses no repeat until its
+// audio is finished. Everything another session did meanwhile counts, also after it is over and also
+// when the overlay gave it the same intent.
+#[test]
+fn a_repeat_leaves_out_only_its_own_unfinished_recording() {
+    let jobs = TranscriptionJobs::default();
+    let registry = CaptureDictations::default();
+    let of = |intent: &str, session: &str| JobRequest {
+        intent_id: intent.into(),
+        session_id: session.into(),
+        ..request()
+    };
+    let enter = |intent: &str, session: &str| {
+        let provider = Arc::new(FakeProvider::default());
+        let start = Arc::new(|_: &JobRequest| panic!("unreleased"));
+        (registry.get_with(of(intent, session), jobs.clone(), provider, start)).unwrap()
+    };
+    let known = || Some("own".to_owned());
+    let epoch = || registry.idle_epoch_beside(&jobs, known);
+    // The first press can come before its capture has a session and so before it does any work.
+    let before = registry.idle_epoch_beside(&jobs, || None).unwrap();
+    let entry = enter("one", "own");
+    assert_eq!(epoch(), Some(before), "its own piece is no other work");
+    assert!(registry.idle_epoch_beside(&jobs, || None).is_none());
+    assert!(registry.idle_epoch(&jobs).is_none());
+
+    let job = jobs.admit_initial(of("one", "own"), settings()).unwrap();
+    assert_eq!(epoch(), Some(before));
+    registry.retire(&entry);
+    jobs.cancel("overlay", "own", "one").unwrap();
+    assert_eq!(epoch(), Some(before));
+    jobs.complete_failure(&job).unwrap();
+    assert_eq!(epoch(), Some(before));
+
+    let mut last = before;
+    for (intent, session) in [("two", "foreign"), ("one", "same intent")] {
+        let foreign = enter(intent, session);
+        assert!(epoch().is_none(), "{session}");
+        registry.retire(&foreign);
+        let after = epoch().expect("the other recording is over");
+        assert_ne!(after, last, "{session}");
+        // Its own work after that brings the old answer back in no way.
+        registry.retire(&enter("one", "own"));
+        assert_eq!(epoch(), Some(after), "{session}");
+        last = after;
+    }
+    // A job that starts and fails between two looks.
+    let failing = TranscriptionJobs::default();
+    let count = || failing.idle_sequence_beside(&[], Some("own")).unwrap();
+    let before = count();
+    let job = failing.admit_initial(of("one", "other"), settings());
+    failing.complete_failure(&job.unwrap()).unwrap();
+    assert_ne!(count(), before);
+
+    let job = jobs
+        .admit_initial(of("two", "foreign"), settings())
+        .unwrap();
+    assert!(epoch().is_none());
+    jobs.authorize_delivery(&job, "text", 1).unwrap();
+    jobs.complete_success(&job).unwrap();
+    assert!(epoch().is_none(), "a paste of another text still waits");
+    jobs.complete_delivery("overlay", "two").unwrap();
+    assert_ne!(epoch().unwrap(), last);
+
+    let entry = enter("one", "own");
+    assert!(epoch().is_some());
+    entry.sealed.store(true, Ordering::Release);
+    assert!(epoch().is_none(), "finished audio is to be delivered");
+}

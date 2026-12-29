@@ -26,7 +26,9 @@ use crate::services::dictation::{
     SttJobStage,
 };
 use crate::services::repeat_paste::RepeatPaste;
-use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
+use crate::services::transcription_jobs::{
+    too_many_jobs, LastSteps, TranscriptionJobs, MAX_ACTIVE_JOBS,
+};
 use crate::storage::{
     EchoStorage, KeyStatus, PersistedSettings, SettingsUpdate, TranscriptionSource, UsagePurpose,
 };
@@ -45,7 +47,7 @@ use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
 pub(crate) struct CaptureDictations {
-    work_epoch: Arc<std::sync::atomic::AtomicU64>,
+    work: Arc<Work>,
     entries: Arc<Mutex<HashMap<String, Arc<CaptureDictation>>>>,
     capturing: Arc<Mutex<Option<String>>>,
     partial_publisher: SegmentPublisher,
@@ -53,6 +55,22 @@ pub(crate) struct CaptureDictations {
     live_start: Arc<Mutex<Option<PendingLive>>>,
     #[cfg(test)]
     test_deadlines: Arc<Mutex<Option<TestDeadlines>>>,
+}
+
+/// Counts what ends a waiting repeat, also after it is over.
+#[derive(Default)]
+struct Work(Mutex<(u64, LastSteps)>);
+
+impl Work {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, LastSteps)> {
+        self.0.lock().expect("work counter")
+    }
+
+    fn note(&self, session_id: &str) {
+        let mut work = self.lock();
+        work.0 += 1;
+        work.1.note(session_id);
+    }
 }
 
 #[cfg(test)]
@@ -69,8 +87,8 @@ struct PendingLive {
     /// microphone choice and sound volume stay.
     reservation: CaptureReservation,
     control: LiveControl,
-    /// `None` until the recording has begun.
-    session_id: Option<String>,
+    /// Empty until the recording has begun.
+    session_id: Arc<OnceLock<String>>,
     /// Lets the audio go. The one confirmation takes it.
     release: Option<oneshot::Sender<()>>,
     /// `None` once the recording has begun.
@@ -384,7 +402,7 @@ impl CaptureDictations {
     pub(crate) fn with_partial_publisher(partial_publisher: SegmentPublisher) -> Self {
         Self {
             entries: Arc::default(),
-            work_epoch: Arc::default(),
+            work: Arc::default(),
             capturing: Arc::default(),
             partial_publisher,
             live_publisher: Arc::new(|_| {}),
@@ -609,7 +627,7 @@ impl CaptureDictations {
             return Err(too_many_jobs());
         }
         if works {
-            self.work_epoch.fetch_add(1, Ordering::Release);
+            self.work.note(&entry.request.session_id);
         }
         entries.insert(entry.request.intent_id.clone(), entry.clone());
         Ok(entry)
@@ -876,6 +894,35 @@ impl CaptureDictations {
     // Suspended interruptions can still own a job, but no longer dispatch work.
     pub(crate) fn idle_epoch(&self, jobs: &TranscriptionJobs) -> Option<(u64, u64)> {
         let entries = self.entries.try_lock().ok()?;
+        let dormant = Self::dormant(&entries, None)?;
+        Some((self.work.lock().0, jobs.idle_sequence(&dormant)?))
+    }
+
+    /// Like `idle_epoch`, as if the recording whose session `own` answers had done nothing yet. Once
+    /// its audio is finished it counts like any other. It may still use the registry while it ends,
+    /// so this waits for the lock.
+    pub(crate) fn idle_epoch_beside(
+        &self,
+        jobs: &TranscriptionJobs,
+        own: impl FnOnce() -> Option<String>,
+    ) -> Option<(u64, u64)> {
+        let entries = self.entries.lock().ok()?;
+        // A capture gets its session before its entry. Asked only now, none means no entry either.
+        let own = own();
+        let own = own.as_deref();
+        let dormant = Self::dormant(&entries, own)?;
+        let work = {
+            let work = self.work.lock();
+            work.1.others(own, work.0)
+        };
+        Some((work, jobs.idle_sequence_beside(&dormant, own)?))
+    }
+
+    /// The suspended interruptions, or `None` while anything but them and the session `own` may work.
+    fn dormant<'a>(
+        entries: &'a HashMap<String, Arc<CaptureDictation>>,
+        own: Option<&str>,
+    ) -> Option<Vec<(&'a str, &'a str)>> {
         let mut dormant = Vec::new();
         for entry in entries.values() {
             if entry.released.load(Ordering::Acquire)
@@ -891,14 +938,14 @@ impl CaptureDictations {
                     entry.request.intent_id.as_str(),
                     entry.request.session_id.as_str(),
                 ));
-            } else if entry.recovery.is_none() {
+            } else if entry.recovery.is_none()
+                && (entry.sealed.load(Ordering::Acquire)
+                    || own != Some(entry.request.session_id.as_str()))
+            {
                 return None;
             }
         }
-        Some((
-            self.work_epoch.load(Ordering::Acquire),
-            jobs.idle_sequence(&dormant)?,
-        ))
+        Some(dormant)
     }
 
     pub(crate) fn validate_session(
@@ -1084,11 +1131,12 @@ pub(crate) fn prepare_live(
     let drafts = draft_target(reservation);
     #[cfg(test)]
     let drafts = observed(app, reservation, drafts);
-    let work_epoch = dictations.work_epoch.clone();
+    let session = Arc::<OnceLock<String>>::default();
+    let (work, own) = (dictations.work.clone(), session.clone());
     *dictations.live_start() = Some(PendingLive {
         reservation: named,
         control,
-        session_id: None,
+        session_id: session,
         release: Some(release),
         run: Some(LiveRun {
             adapter,
@@ -1098,7 +1146,7 @@ pub(crate) fn prepare_live(
             saved_key,
             replacements: reservation.replacements.clone(),
             confirmed: Box::new(move || {
-                work_epoch.fetch_add(1, Ordering::Release);
+                work.note(own.get().expect("a recording that runs has a session"))
             }),
             newest: Arc::new(app.state::<DesktopAudioCapture>().newest(reservation)),
             publish: dictations.live_publisher.clone(),
@@ -1185,7 +1233,7 @@ pub(crate) fn confirm_live(
         .as_mut()
         .filter(|start| {
             start.reservation.intent_id == intent_id
-                && start.session_id.as_deref() == Some(session_id)
+                && start.session_id.get().is_some_and(|id| id == session_id)
         })
         .filter(|start| {
             let capture = app.state::<DesktopAudioCapture>();
@@ -1203,7 +1251,7 @@ pub(crate) fn confirm_live(
         ),
     };
     if let Some(repeat) = app.try_state::<RepeatPaste>() {
-        repeat.revoke(Some(intent_id));
+        repeat.revoke_first(intent_id);
     }
     drop(drafts);
     if let Some(release) = release {
@@ -1224,7 +1272,7 @@ fn begin_live(
         .as_mut()
         .filter(|start| start.reservation.intent_id == request.intent_id)
         .and_then(|start| {
-            start.session_id = Some(request.session_id.clone());
+            let _ = start.session_id.set(request.session_id.clone());
             start.run.take()
         });
     let Some(run) = run else { return };
@@ -1561,7 +1609,7 @@ pub(super) async fn interrupted_action(
         if matches!(action, super::InterruptionAction::Discard) {
             entries.remove(&request.intent_id);
         } else {
-            dictations.work_epoch.fetch_add(1, Ordering::Release);
+            dictations.work.note(&request.session_id);
         }
         entry
     };
@@ -1609,7 +1657,7 @@ pub(super) async fn recover(
         Ok(None)
     } else {
         let models = app.state::<Arc<crate::services::local_models::LocalModels>>();
-        dictations.work_epoch.fetch_add(1, Ordering::Release);
+        dictations.work.note(&entry.request.session_id);
         let claim = models.engine.admit(Some(recovery.epoch))?;
         recovery
             .claim

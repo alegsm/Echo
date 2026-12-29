@@ -302,6 +302,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             channel_count: played.opened.channel_count,
             sample_format: played.opened.sample_format,
             capture_started_at: played.started_at,
+            staged: None,
             last_progress_second: 0,
             diagnostics: played.preparation.diagnostics,
             device_observer: played.preparation.device_observer,
@@ -430,6 +431,45 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         metadata
     }
 
+    pub(super) fn stage(
+        &mut self,
+        request: StopCapture,
+        may_act: impl FnOnce() -> bool,
+    ) -> Result<(), CaptureError> {
+        // A fault or a limit that is already due ends the recording the ordinary way.
+        self.process_backend_events();
+        self.enforce_deadlines();
+        let mut active = self.take_matching_capture(&request)?;
+        if !self.gate.stage(active.reservation.generation, may_act) {
+            self.active = Some(active);
+            return Err(CaptureError::new(
+                CaptureErrorCode::InvalidReservation,
+                "stage",
+            ));
+        }
+        if active.staged.is_some() {
+            self.active = Some(active);
+            return Ok(());
+        }
+        active.meter = None;
+        let now = self.now();
+        active.staged = Some(Staged {
+            duration: active.elapsed(now),
+            expires_at: now + STAGE_LIMIT,
+        });
+        finish_stream(&mut active);
+        self.active = Some(active);
+        // Closing the stream can bring up a fault that ends the recording.
+        self.process_backend_events();
+        if self.active.is_none() {
+            return Err(CaptureError::new(
+                CaptureErrorCode::SessionNotFound,
+                "stage",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn stop(
         &mut self,
         request: StopCapture,
@@ -440,6 +480,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .find_session(&request.owner, &request.session_id, &request.intent_id)
         {
             return Ok(metadata);
+        }
+        if (self.active.as_ref()).is_some_and(|active| active.staged.is_some()) {
+            // A commit can come after its stage expired and before the next look at that.
+            self.enforce_deadlines();
         }
         let mut active = self.take_matching_capture(&request)?;
         self.gate
@@ -454,7 +498,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             live.stop();
         }
         self.emit_terminal(&active, "stop_requested", None, CapturePhase::Stopping);
-        let duration = self.now().duration_since(active.capture_started_at);
+        let duration = active.elapsed(self.now());
         finish_stream(&mut active);
         if !active.interrupted
             && matches!(
@@ -503,8 +547,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             }
             result
         } else {
+            // A second press that took this recording away does not hide a fault of the device.
+            let fault = active
+                .fault()
+                .filter(|_| self.gate.is_recopy(active.reservation.generation));
             Err(CaptureError::new(
-                CaptureErrorCode::CaptureCancelled,
+                fault.unwrap_or(CaptureErrorCode::CaptureCancelled),
                 "stop",
             ))
         };
@@ -538,13 +586,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         duration: Duration,
         stopped_at: std::time::Instant,
     ) -> Result<AudioArtifactMetadata, CaptureError> {
-        if active.interrupted && active.live().is_some() {
+        if let Some(fault) = active.fault().filter(|_| active.live().is_some()) {
             // The provider heard only a part, so there is nothing to offer for a recovery.
-            let code = match active.buffer.latched_event() {
-                Some(BackendEvent::StreamError(_, code)) => code,
-                _ => CaptureErrorCode::DeviceUnavailable,
-            };
-            return Err(CaptureError::new(code, "interruption"));
+            return Err(CaptureError::new(fault, "interruption"));
         }
         let samples = active.buffer.stats().1;
         if duration < self.policy.minimum_capture_duration

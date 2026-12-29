@@ -6,7 +6,9 @@ use crate::audio::{
     tests::fixtures::owner, CancelCapture, CaptureError, CaptureErrorCode, CapturePhase,
     StopCapture,
 };
-use crate::commands::audio_capture::{cancel_marking_recopy, start_undecided_capture};
+use crate::commands::audio_capture::{
+    cancel_marking_recopy, start_pressed_capture, start_undecided_capture,
+};
 use crate::commands::stt::{pipeline, TranscribeArtifactRequest, TranscribeArtifactResult};
 use crate::platform::RepeatFocus;
 use crate::services::credentials::CredentialService;
@@ -17,7 +19,7 @@ use crate::services::dictation::live::tests::harness::{
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
 use crate::services::dictation::{AcceptDraft, DispatchGate};
 use crate::services::polish::{Action, HostedFixture, HostedModel, HostedReply};
-use crate::services::repeat_paste::{Epoch, RepeatPaste};
+use crate::services::repeat_paste::{Epoch, FirstPress, RepeatPaste};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::MAX_ACTIVE_JOBS;
 use crate::storage::EchoStorage;
@@ -57,8 +59,23 @@ impl Fixture {
         cancel_marking_recopy(
             &runtime,
             &self.capture,
+            None,
             cancel(id, session, "recopy_gesture"),
+            || true,
         )
+    }
+
+    /// Whether the second press of the gesture that started this recording may repeat.
+    fn claims_repeat(&self, id: &str, session: &str) -> bool {
+        let service = self.app.state::<RepeatPaste>();
+        let claim = service.claim(
+            &self.capture,
+            (id, Some(session)),
+            None,
+            // The clock of this file stands still, and that of a key press does not.
+            std::time::Instant::now(),
+        );
+        claim.is_some_and(|claim| claim.grant.is_ok())
     }
 
     /// Nothing of `id` left this device, and it holds neither a job nor a place for one.
@@ -172,7 +189,7 @@ async fn call(window: &Window, cmd: &str, body: Value) -> Result<Value, Value> {
 }
 
 /// Presses the key with Paste last text on, and returns whether its arm still holds.
-async fn press_armed(f: &Fixture, id: &str) -> (String, Arc<AtomicBool>) {
+pub(super) async fn press_armed(f: &Fixture, id: &str) -> (String, Arc<AtomicBool>) {
     let app = f.app.handle();
     // Another test of this process may be delivering a text right now.
     let mut epoch = None;
@@ -182,14 +199,17 @@ async fn press_armed(f: &Fixture, id: &str) -> (String, Arc<AtomicBool>) {
     })
     .await;
     let mut held = None;
-    let started = start_undecided_capture(&f.overlay, id, async |pending, capture| {
-        RepeatPaste::arm(app, capture, &pending.reservation, epoch, |_, live| {
+    let first = FirstPress {
+        // The clock of this file stands still, and that of a key press does not.
+        edge: std::time::Instant::now(),
+        epoch,
+        observe: Box::new(|_, live| {
             held = Some(live);
             RepeatFocus::simulated(true, true, || true)
-        });
-        Ok(())
-    });
-    let session = started.await.unwrap().session_id;
+        }),
+    };
+    let started = start_pressed_capture(&f.overlay, id, Some(first), async |_, _| Ok(())).await;
+    let session = started.unwrap().session_id;
     let held = held.expect("the gesture is armed");
     assert!(held.load(Ordering::Acquire));
     (session, held)
@@ -215,11 +235,11 @@ fn a_repeat_gesture_never_sends_what_its_first_press_recorded() {
             f.speak(SECOND / 2);
             tick(GESTURE).await;
             f.assert_withheld("one").await;
-            let service = f.app.state::<RepeatPaste>();
             if blocked {
-                service.revoke(Some("one"));
+                f.app.state::<RepeatPaste>().revoke(Some("one"));
             } else {
-                assert!(service.claim("one").is_ok(), "the repeat was not armed");
+                let is_armed = f.claims_repeat("one", &session);
+                assert!(is_armed, "the repeat was not armed");
             }
             f.retire("one", &session).unwrap();
             f.confirm("one", &session).await.unwrap_err();
@@ -1182,7 +1202,7 @@ fn the_local_text_after_a_failed_provider_gets_a_correction_of_its_own() {
 }
 
 /// Speech recognition that hears the same words in every piece, and tells when it is asked.
-struct Hears(&'static str, Arc<Notify>);
+pub(super) struct Hears(pub(super) &'static str, pub(super) Arc<Notify>);
 
 impl SegmentProvider for Hears {
     fn transcribe(&self, settings: FrozenJobSettings, _: Arc<[u8]>, _: DispatchGate) -> Heard<'_> {
@@ -1430,7 +1450,7 @@ fn a_repeat_gesture_makes_no_drafts_of_its_first_press() {
         }
         asked.notified().await;
         assert_eq!(f.states("one"), ["transcribing"]);
-        assert!(f.app.state::<RepeatPaste>().claim("one").is_ok());
+        assert!(f.claims_repeat("one", &session));
         f.retire("one", &session).unwrap();
         f.confirm("one", &session).await.unwrap_err();
         tick(Duration::from_secs(20)).await;

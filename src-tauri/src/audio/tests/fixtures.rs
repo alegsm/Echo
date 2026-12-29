@@ -356,8 +356,13 @@ impl FakeInput {
         }
     }
 
-    pub(crate) fn feed_samples(&self, coordinator: &DesktopAudioCapture, samples: &[f32]) {
+    /// Delivers one block and leaves it to the next look of the actor.
+    pub(super) fn append(&self, samples: &[f32]) {
         self.0.lock().unwrap().as_ref().unwrap().append(samples);
+    }
+
+    pub(crate) fn feed_samples(&self, coordinator: &DesktopAudioCapture, samples: &[f32]) {
+        self.append(samples);
         coordinator
             .request(crate::audio::actor::ActorCommand::DrainSegments)
             .unwrap();
